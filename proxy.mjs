@@ -31,6 +31,7 @@ function loadConfig() {
     fingerprintSalt: '',
     deviceProjectDir: '', // 伪造的项目目录（留空则用内置的 C:\Users\dev\projects\app） // 改这个值 = 让所有账号换一台设备（见设备指纹注释）
     emptySystemPlaceholder: true, // 无 system prompt 时发空格占位，阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
+    traceRequests: true,          // 每个请求打一行「CC request trace」（缓存排障用，见 attachRequestTrace）
     upstreamProxy: '',            // 上游 HTTP 代理，如 http://127.0.0.1:7890（issue #18）
   };
 
@@ -57,6 +58,7 @@ function loadConfig() {
   if (process.env.CC_CLI_MODE) defaults.cliMode = process.env.CC_CLI_MODE;
   if (process.env.CC_CLI_SESSION_MODE) defaults.cliSessionMode = process.env.CC_CLI_SESSION_MODE;
   if (process.env.CC_EMPTY_SYSTEM_PLACEHOLDER) defaults.emptySystemPlaceholder = process.env.CC_EMPTY_SYSTEM_PLACEHOLDER !== 'false';
+  if (process.env.CC_TRACE_REQUESTS !== undefined) defaults.traceRequests = process.env.CC_TRACE_REQUESTS !== 'false';
   if (process.env.CC_UPSTREAM_PROXY) defaults.upstreamProxy = process.env.CC_UPSTREAM_PROXY;
 
   return defaults;
@@ -377,19 +379,134 @@ function deriveSessionId(apiKey, ccBody) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function getSessionId(incomingHeaders, apiKey, promptCacheKey, ccBody) {
+// 优先级与候选名一一对应（顺序即优先级），供排障日志标注「这个 session 从哪来」。
+const SESSION_SOURCES = ['x-session-id', 'x-claude-code-session-id', 'session_id', 'prompt_cache_key'];
+
+function resolveSession(incomingHeaders, apiKey, promptCacheKey, ccBody) {
   // 优先从客户端传来的 session 类 header 获取
-  const candidates = [
+  const values = [
     incomingHeaders['x-session-id'],
     incomingHeaders['x-claude-code-session-id'],
     incomingHeaders['session_id'],
     promptCacheKey,
   ];
-  for (const id of candidates) {
-    if (id && typeof id === 'string' && id.length >= 8) return id;
+  for (let i = 0; i < values.length; i++) {
+    const id = values[i];
+    if (id && typeof id === 'string' && id.length >= 8) return { id, source: SESSION_SOURCES[i] };
   }
   // 客户端未提供会话标识时按请求内容派生
-  return deriveSessionId(apiKey, ccBody);
+  return { id: deriveSessionId(apiKey, ccBody), source: 'derived' };
+}
+
+function getSessionId(incomingHeaders, apiKey, promptCacheKey, ccBody) {
+  return resolveSession(incomingHeaders, apiKey, promptCacheKey, ccBody).id;
+}
+
+// ── 请求级缓存追踪 ─────────────────────────────────────────
+// 目的：下次再出现「连续几十次 cache=0」时，能用一行日志直接定性，不必再跑探针。
+// 机制：缓存桶 = (apiKey, model, system 全文)；tools 与历史属于前缀的一部分。
+// 因此一次请求记下 system/tools 指纹 + 实际选中的 session + 上游回报的 cached tokens，
+// 相邻两次一对比就能区分两种完全不同的故障：
+//   sysChanged=false 且 cachedTokens=0 → 前缀没动，是上游那段时间没给缓存（客户端无解）；
+//   sysChanged=true                    → 我们自己换了缓存桶（如跨天 resume 多出的日期行）。
+// gapMs 顺带记录「距本 session 上一次请求多久」，用来解释缓存 TTL 过期后重新预填。
+const TRACE_MAX_SESSIONS = 500;   // 只做卫生用，超出按插入顺序淘汰最旧的
+const traceLastSeen = new Map();  // sessionId → { sysSha, toolsSha, at, n }
+
+function shortHash(text, n = 10) {
+  return crypto.createHash('sha1').update(text).digest('hex').slice(0, n);
+}
+
+function prefixFingerprint(ccBody) {
+  const params = (ccBody && ccBody.params) || {};
+  const sysText = Array.isArray(params.system)
+    ? params.system.map(b => (b && typeof b.text === 'string' ? b.text : '')).join('\0')
+    : '';
+  // tools 不在 deriveSessionId 的输入里，但属于上游前缀，变动同样会造成未命中，故一并记指纹
+  const tools = Array.isArray(params.tools) ? params.tools : [];
+  const toolsText = tools
+    .map(t => `${t.name}\0${t.description}\0${JSON.stringify(t.input_schema || null)}`)
+    .join('\0');
+  return {
+    sysSha: shortHash(sysText),
+    sysChars: sysText.length,
+    toolsSha: shortHash(toolsText),
+    toolsCount: tools.length,
+    msgs: Array.isArray(params.messages) ? params.messages.length : 0,
+  };
+}
+
+/**
+ * 把本次请求的指纹写进 trace（调用方持有该对象，响应结束时统一打一行）。
+ * 同时维护「同 session 上一次」的对比结果：sysChanged / gapMs / n。
+ */
+function noteTrace(trace, body, session) {
+  if (!trace || CFG.traceRequests === false) return;
+  // 同一请求的重试（上游闪断 <= UPSTREAM_RETRY_MAX 次）共用一份 trace：
+  // 重试不改变前缀，也不该把 n 加两次，否则「本 session 第几次请求」会虚高。
+  if (trace.sessionId) return;
+  const fp = prefixFingerprint(body);
+  const prev = traceLastSeen.get(session.id);
+  const now = Date.now();
+  Object.assign(trace, fp, {
+    sessionId: session.id,
+    sessionSource: session.source,
+    threadIdSent: isWireUuid(session.id),
+    sysChanged: prev ? prev.sysSha !== fp.sysSha : null,
+    toolsChanged: prev ? prev.toolsSha !== fp.toolsSha : null,
+    gapMs: prev ? now - prev.at : null,
+    nInSession: prev ? prev.n + 1 : 1,
+  });
+  traceLastSeen.delete(session.id);   // 重新插入以维持「最新在末尾」的淘汰顺序
+  traceLastSeen.set(session.id, {
+    sysSha: fp.sysSha, toolsSha: fp.toolsSha, at: now, n: prev ? prev.n + 1 : 1,
+  });
+  if (traceLastSeen.size > TRACE_MAX_SESSIONS) {
+    traceLastSeen.delete(traceLastSeen.keys().next().value);
+  }
+}
+
+/**
+ * 每个请求恰好打一行 `CC request trace`。
+ * 先到 finish 还是先到 close 都可（客户端断连没有 finish），用 logged 兜住重复。
+ * usage 传函数而不是值：流式路径的 token 计数在响应末尾才齐，闭包读的是最新值。
+ */
+function attachRequestTrace(res, trace, meta) {
+  let logged = false;
+  const emit = () => {
+    if (logged || !trace || !trace.sessionId) return;
+    if (CFG.traceRequests === false) return;   // 关闭时连 n/gap 记账也一并不做（见 noteTrace 的开关判断）
+    logged = true;
+    const u = (typeof meta.usage === 'function' ? meta.usage() : meta.usage) || {};
+    const input = u.input ?? trace.input ?? null;
+    const cached = u.cached ?? trace.cached ?? null;
+    log('info', 'CC request trace', {
+      path: meta.path,
+      model: meta.model,
+      streaming: !!meta.streaming,
+      status: res.statusCode,
+      elapsedMs: Date.now() - meta.startTime,
+      session: trace.sessionId.slice(0, 24),
+      sessionSource: trace.sessionSource,
+      threadIdSent: trace.threadIdSent,
+      sysSha: trace.sysSha,
+      sysChars: trace.sysChars,
+      sysChanged: trace.sysChanged,
+      toolsSha: trace.toolsSha,
+      toolsCount: trace.toolsCount,
+      toolsChanged: trace.toolsChanged,
+      msgs: trace.msgs,
+      n: trace.nInSession,
+      gapMs: trace.gapMs,
+      inputTokens: input,
+      cachedTokens: cached,
+      // 命中率只在这里算：上游的 inputTokens 含缓存命中部分，故 cached/input 才是命中率
+      cacheHitPct: input ? Math.round((10000 * (cached || 0)) / input) / 100 : null,
+    });
+  };
+  res.once('finish', emit);
+  res.once('close', emit);
+  return trace;
 }
 
 // CC 线上信封的 threadId 只接受合法 UUID —— 对应 CLI 的 toWireThreadId：
@@ -1483,10 +1600,12 @@ function upstreamFetch(urlStr, options) {
 
 // ── 流式转发 ────────────────────────────────────────
 
-async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey) {
+async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey, trace) {
   const url = `${CFG.apiBase}/alpha/generate`;
   const traceparent = generateTraceparent();
-  const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
+  const session = resolveSession(incomingHeaders, apiKey, promptCacheKey, body);
+  const sessionId = session.id;
+  noteTrace(trace, body, session);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
   // 同时按 CLI 的键顺序重排：config, memory, taste, skills, permissionMode, threadId, mode, params
   if (isWireUuid(sessionId)) {
@@ -1570,6 +1689,15 @@ async function handleChatCompletions(req, res) {
   let upstreamError = null;   // 非流式路径解析出的上游语义错误（error 事件）
   let delivered = false;      // 本次尝试是否真的把正常响应交付给了下游（用于重试后的日志/计数）
 
+  // 请求级缓存追踪：一行日志把「前缀有没有变」与「上游给没给缓存」分开。
+  const trace = attachRequestTrace(res, {}, {
+    path: '/v1/chat/completions', model, streaming: stream, startTime,
+    // usage 在各分支末尾才齐（流式在 translator，非流式在局部 usage），故传取值函数
+    usage: () => (translator
+      ? { input: translator.inputTokens, cached: translator.cachedInputTokens }
+      : { input: trace.input, cached: trace.cached }),
+  });
+
   // 发起下一次尝试前，把本次尝试的上游连接收干净并记账。
   // 只在「下游尚未收到任何字节」时调用 —— 下游没有开始过，重试才是无损的。
   const rewindAttempt = async (message, fields) => {
@@ -1648,7 +1776,7 @@ async function handleChatCompletions(req, res) {
     // 首次初始化（fingerprint + lifecycle）
     await ensureInitialized(apiKey, abortController.signal);
     // 转发到 CC API（传入客户端 headers，用于提取 session ID）
-    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
+    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey, trace);
 
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
@@ -1956,6 +2084,8 @@ async function handleChatCompletions(req, res) {
       }
 
       consecutiveTimeouts = 0;
+      // 非流式没有 translator，把用量写进 trace 供收尾日志读取
+      if (usage) { trace.input = usage.inputTokens ?? 0; trace.cached = usage.cachedInputTokens ?? 0; }
       sendJSON(res, 200, {
         id: completionId,
         object: 'chat.completion',
@@ -2604,10 +2734,18 @@ async function handleMessages(req, res) {
   let reader = null;
   let bytesReceived = 0; let lastCcEvent = ''; let fullText = '';
 
+  // 请求级缓存追踪（见 attachRequestTrace 注释）
+  const trace = attachRequestTrace(res, {}, {
+    path: '/v1/messages', model, streaming: stream, startTime,
+    usage: () => (trace.ctx
+      ? { input: trace.ctx.inputTokens, cached: trace.ctx.cachedInputTokens }
+      : { input: trace.input, cached: trace.cached }),
+  });
+
   try {
     // 首次初始化（fingerprint + lifecycle）
     await ensureInitialized(apiKey, abortController.signal);
-    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
+    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, undefined, trace);
 
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
@@ -2682,6 +2820,7 @@ async function handleMessages(req, res) {
       try {
         messageId = 'msg_' + randomUUID().slice(0, 12);
         ctx = { bytesReceived: 0, lastCcEvent: '', inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, upstreamError: null };
+        trace.ctx = ctx;   // 收尾日志从 ctx 读用量（流式 Anthropic 路径没有 translator 对象可读）
         const generator = createAnthropicSseTranslator(ccResponse, model, messageId, ctx);
         for await (const event of generator) {
           if (aborted) break;
@@ -2884,6 +3023,8 @@ async function handleMessages(req, res) {
       }
 
       consecutiveTimeouts = 0;
+      // 非流式没有 ctx，把用量写进 trace 供收尾日志读取
+      if (usage) { trace.input = usage.inputTokens ?? 0; trace.cached = usage.cachedInputTokens ?? 0; }
       sendJSON(res, 200, buildAnthropicResponse(model, fullText, toolCalls, finishReason, usage, thinkingText));
     }
   } catch (e) {
@@ -3629,6 +3770,14 @@ async function handleResponses(req, res) {
   let reader = null;
   let translator = null;
 
+  // 请求级缓存追踪（见 attachRequestTrace 注释）。前面已把 respReq 置空，这里只引用得到缓存的元信息。
+  const trace = attachRequestTrace(res, {}, {
+    path: '/v1/responses', model, streaming: stream, startTime,
+    usage: () => (translator
+      ? { input: translator.inputTokens, cached: translator.cachedInputTokens }
+      : { input: trace.input, cached: trace.cached }),
+  });
+
   res.on('close', () => {
     if (res.writableEnded) return;
     aborted = true;
@@ -3641,7 +3790,7 @@ async function handleResponses(req, res) {
 
   try {
     await ensureInitialized(apiKey, abortController.signal);
-    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
+    const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey, trace);
 
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
@@ -3896,6 +4045,8 @@ async function handleResponses(req, res) {
 
       consecutiveTimeouts = 0;
       echoOpts.finishReason = finishReason;
+      // 非流式没有 translator，把用量写进 trace 供收尾日志读取
+      if (usage) { trace.input = usage.inputTokens ?? 0; trace.cached = usage.cachedInputTokens ?? 0; }
       sendJSON(res, 200, buildResponsesObject(
         responseId, model, created, fullText, thinkingText, toolCalls, usage, echoOpts));
     }
