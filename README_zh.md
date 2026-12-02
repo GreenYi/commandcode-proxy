@@ -66,6 +66,7 @@ commandcode/
 | `fingerprintSalt` | `""` | 设备指纹的盐。**成批换设备身份**就用它（同一个 key 永远报同一台设备）|
 | `deviceProjectDir` | `""` | 伪装的项目目录（空则用内置 `C:\Users\dev\projects\app`）；改了 = 所有账号换一台设备 |
 | `emptySystemPlaceholder` | `true` | 无 system prompt 时发空格占位，阻止上游注入约 7.5K token 默认提示词（[#17](https://github.com/MAXeaglet/commandcode-proxy/issues/17)）|
+| `traceRequests` | `true` | 每个请求打一行 `CC request trace`（system/tools 指纹 + session 来源 + 上游 cached tokens）。用于区分「自己换了缓存桶」与「上游没给缓存」；`false` 全静默 |
 
 ### 环境变量
 
@@ -84,6 +85,7 @@ commandcode/
 | `CC_FINGERPRINT_SALT` | 空 | 设备指纹盐 → `fingerprintSalt` |
 | `CC_DEVICE_PROJECT_DIR` | 空 | 伪装的项目目录 → `deviceProjectDir` |
 | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | 无 system prompt 时发空格占位；`false` 关掉 → `emptySystemPlaceholder` |
+| `CC_TRACE_REQUESTS` | `true` | 是否打请求级 `CC request trace`；`false` 关掉 → `traceRequests` |
 | `CC_MAX_BODY_MB` | `100` | 请求体上限（MB），超限返回 `413` |
 | `CC_MAX_TOOL_IMAGE_MB` | `6` | 单请求内工具截图（base64）总预算，超预算的老图换成占位；`0` 关闭，见[工具截图预算](#工具截图预算) |
 | `CC_STREAM_IDLE_MS` | `30000` | 流式上游读空闲超时，见[上游空闲超时](#上游空闲超时) |
@@ -175,6 +177,32 @@ CC_UPSTREAM_PROXY=http://127.0.0.1:7890 npm start
 - 代理地址里带账号密码（`http://user:pass@host:port`）时，日志只保留 `host:port`，**不打印口令**。
 
 > Node 原生 `fetch` **不读** `HTTPS_PROXY`/`HTTP_PROXY`。官方环境变量路线需要 Node ≥ 22.21 / 24.5 且设 `NODE_USE_ENV_PROXY=1`；本选项两者都不需要。
+
+### 请求级缓存追踪（`traceRequests` / `CC_TRACE_REQUESTS`）
+
+默认开启，每个请求在日志里产出**恰好一行** `CC request trace`：
+
+```json
+{"path":"/v1/responses","model":"deepseek/deepseek-v4.1-flash","streaming":true,"status":200,
+ "session":"3a8b1bb4-c520-4f2e-8a11-0d3f5d1e6a77","sessionSource":"derived","threadIdSent":true,
+ "sysSha":"5f3455e5ab","sysChars":15234,"sysChanged":false,"toolsSha":"9c1f0a7b32","toolsCount":20,
+ "toolsChanged":false,"msgs":41,"n":7,"gapMs":7390,"inputTokens":166320,"cachedTokens":165632,"cacheHitPct":99.59}
+```
+
+判读口径（这是它存在的唯一目的）：
+
+| 观察 | 结论 |
+|---|---|
+| `sysChanged=false` 且 `cachedTokens=0` | 前缀没动却零命中 → **上游那段时间不给缓存**，客户端侧无可修 |
+| `sysChanged=true` | 我们自己换了缓存桶（如跨天 `/resume` 多出的日期行、system 里带时间戳） |
+| `toolsChanged=true` | tools 声明变了 —— 它不在 `deriveSessionId` 的输入里，但一样会打断前缀 |
+| `n` 小 + `gapMs` 很大 | 该会话隔了很久才续上，缓存 TTL 已过期，首轮冷属正常 |
+| `threadIdSent=false` | session 值不是合法 UUID（如 `pck_<hex24>`），信封里省略了 `threadId`；**不影响命中** |
+
+- 指纹是 `sha1[0:10]`，不含任何 prompt 原文；`session` 只取前 24 字符。
+- 只记元信息，**不落任何 message 内容**。
+- `CC_TRACE_REQUESTS=false` 完全静默（连 `n`/`gapMs` 的记账也停）。
+- 每次 proxy 进程启动时 `n` 从 1 重新计数（内存态，不落盘）。
 
 ## API 接口
 

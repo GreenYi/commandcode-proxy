@@ -66,6 +66,7 @@ commandcode/
 | `fingerprintSalt` | `""` | Salt for the device fingerprint — use it to rotate the whole fleet's identity (one key still always reports one device) |
 | `deviceProjectDir` | `""` | Faked project directory (empty = built-in `C:\Users\dev\projects\app`); changing it gives every account a different device |
 | `emptySystemPlaceholder` | `true` | Send a space placeholder when there is no system prompt, preventing upstream from injecting its ~7.5K-token default ([#17](https://github.com/MAXeaglet/commandcode-proxy/issues/17)) |
+| `traceRequests` | `true` | Log one `CC request trace` line per request (system/tools fingerprints + session source + upstream cached tokens). Distinguishes "we changed the cache bucket" from "upstream returned no cache"; `false` silences it |
 
 ### Environment Variables
 
@@ -84,6 +85,7 @@ commandcode/
 | `CC_FINGERPRINT_SALT` | empty | Fingerprint salt → `fingerprintSalt` |
 | `CC_DEVICE_PROJECT_DIR` | empty | Faked project directory → `deviceProjectDir` |
 | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | Space placeholder for a missing system prompt; `false` disables → `emptySystemPlaceholder` |
+| `CC_TRACE_REQUESTS` | `true` | Whether to log per-request `CC request trace`; `false` disables → `traceRequests` |
 | `CC_MAX_BODY_MB` | `100` | Max request body size in MB; oversized requests get `413` |
 | `CC_MAX_TOOL_IMAGE_MB` | `6` | Total per-request budget for tool screenshots (base64); older ones become a placeholder; `0` disables. See [Tool screenshot budget](#tool-screenshot-budget) |
 | `CC_STREAM_IDLE_MS` | `30000` | Streaming upstream read idle timeout; see [Upstream idle timeouts](#upstream-idle-timeouts) |
@@ -180,6 +182,32 @@ CC_UPSTREAM_PROXY=http://127.0.0.1:7890 npm start
 - Credentials in the proxy URL (`http://user:pass@host:port`) are never logged: only `host:port` shows up.
 
 > Node's built-in `fetch` does **not** read `HTTPS_PROXY`/`HTTP_PROXY`. The official env-var route requires Node ≥ 22.21 / 24.5 plus `NODE_USE_ENV_PROXY=1`; this option works without either.
+
+### Per-request cache tracing (`traceRequests` / `CC_TRACE_REQUESTS`)
+
+On by default: every request emits **exactly one** `CC request trace` line.
+
+```json
+{"path":"/v1/responses","model":"deepseek/deepseek-v4.1-flash","streaming":true,"status":200,
+ "session":"3a8b1bb4-c520-4f2e-8a11-0d3f5d1e6a77","sessionSource":"derived","threadIdSent":true,
+ "sysSha":"5f3455e5ab","sysChars":15234,"sysChanged":false,"toolsSha":"9c1f0a7b32","toolsCount":20,
+ "toolsChanged":false,"msgs":41,"n":7,"gapMs":7390,"inputTokens":166320,"cachedTokens":165632,"cacheHitPct":99.59}
+```
+
+How to read it (the only reason it exists):
+
+| Observation | Conclusion |
+|---|---|
+| `sysChanged=false` with `cachedTokens=0` | Prefix unchanged yet zero cache → **upstream withheld caching**; nothing to fix client-side |
+| `sysChanged=true` | We changed the cache bucket ourselves (e.g. the extra date line a cross-day `/resume` adds, or a timestamp inside system) |
+| `toolsChanged=true` | Tool declarations changed — not an input to `deriveSessionId`, but it breaks the prefix all the same |
+| small `n` + large `gapMs` | The session resumed after a long pause, so the cache TTL already expired; a cold first call is expected |
+| `threadIdSent=false` | The session value is not a valid UUID (e.g. `pck_<hex24>`), so `threadId` was omitted from the envelope; **does not affect hits** |
+
+- Fingerprints are `sha1[0:10]`; `session` is truncated to 24 chars. No prompt text is logged.
+- Metadata only — **no message content is ever written**.
+- `CC_TRACE_REQUESTS=false` silences it completely (the `n`/`gapMs` bookkeeping stops too).
+- `n` restarts at 1 on every proxy process start (in-memory, not persisted).
 
 ## API Endpoints
 
